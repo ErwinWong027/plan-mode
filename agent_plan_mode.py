@@ -88,16 +88,19 @@ llm = ChatOpenAI(model="gpt-5.2", temperature=0)
 # -----------------------------
 def planner_node(state: AgentState) -> AgentState:
     print("--- 🧠 PLANNING PHASE ---")
+    files_snapshot = list_files.invoke({"directory": "."})
     messages = [
         SystemMessage(content="You are a Tech Lead. Analyze the request and generate a strict execution plan."),
+        SystemMessage(content=f"Current project files:\n{files_snapshot}"),
         *state["messages"],
     ]
     planner_llm = llm.with_structured_output(Plan)
     plan_obj: Plan = planner_llm.invoke(messages)
-    plan_steps = plan_obj.steps if plan_obj and plan_obj.steps else []
+    original_steps = plan_obj.steps if plan_obj and plan_obj.steps else []
+    plan_steps = [PlanStep(step_id=i + 1, description=step.description) for i, step in enumerate(original_steps)]
     for step in plan_steps:
         print(f"PLAN: [ ] {step.step_id}. {step.description}")
-    return {"plan": plan_steps, "current_step_index": 0}
+    return {"messages": state["messages"], "plan": plan_steps, "current_step_index": 0}
 
 
 # -----------------------------
@@ -129,7 +132,10 @@ def should_continue(state: AgentState) -> str:
     messages = state["messages"]
     last_message = messages[-1]
     if isinstance(last_message, AIMessage):
-        if getattr(last_message, "tool_calls", None):
+        tool_calls = getattr(last_message, "tool_calls", None)
+        if not tool_calls and hasattr(last_message, "additional_kwargs"):
+            tool_calls = last_message.additional_kwargs.get("tool_calls")
+        if tool_calls:
             return "tools"
         if "STEP_DONE" in (last_message.content or ""):
             return "next_step"
@@ -146,6 +152,12 @@ def check_finished(state: AgentState) -> str:
         return "end"
     return "executor"
 
+def start_or_end(state: AgentState) -> str:
+    return "executor" if len(state["plan"]) > 0 else "end"
+
+def sanitize_messages_node(state: AgentState) -> AgentState:
+    sanitized = [m for m in state["messages"] if isinstance(m, BaseMessage)]
+    return {"messages": sanitized}
 
 # -----------------------------
 # Graph assembly
@@ -156,9 +168,17 @@ def build_app():
     graph.add_node("executor", executor_node)
     graph.add_node("tools", ToolNode(tools=tools))
     graph.add_node("next_step", next_step_node)
+    graph.add_node("sanitize", sanitize_messages_node)
 
     graph.set_entry_point("planner")
-    graph.add_edge("planner", "executor")
+    graph.add_conditional_edges(
+        "planner",
+        start_or_end,
+        {
+            "executor": "executor",
+            "end": END,
+        },
+    )
 
     graph.add_conditional_edges(
         "executor",
@@ -170,7 +190,8 @@ def build_app():
         },
     )
 
-    graph.add_edge("tools", "executor")
+    graph.add_edge("tools", "sanitize")
+    graph.add_edge("sanitize", "executor")
 
     graph.add_conditional_edges(
         "next_step",
